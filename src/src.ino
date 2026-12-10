@@ -9,11 +9,17 @@
 // E220 M1  -> D6
 // E220 AUX -> D5
 
-#define PIN_M0  7
-#define PIN_M1  6
-#define PIN_AUX 5
-#define PIN_RX  3 // Подключается к TX модуля
-#define PIN_TX  4 // Подключается к RX модуля
+// #define PIN_M0  7
+// #define PIN_M1  6
+// #define PIN_AUX 5
+// #define PIN_RX  3 // Подключается к TX модуля
+// #define PIN_TX  4 // Подключается к RX модуля
+
+#define PIN_M0  2
+#define PIN_M1  3
+#define PIN_AUX 4
+#define PIN_RX  0 // Подключается к TX модуля
+#define PIN_TX  1 // Подключается к RX модуля
 
 E220 lora(PIN_M0, PIN_M1, PIN_AUX, PIN_RX, PIN_TX);
 
@@ -196,5 +202,6 @@ void loop()
 bool sendSayHello()
 {
     lora.sendStringWithAddress("Hello", 0x1234, 23);
+    return true;
 }
 
