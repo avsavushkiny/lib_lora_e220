@@ -9,17 +9,12 @@
 // E220 M1  -> D6
 // E220 AUX -> D5
 
-// #define PIN_M0  7
-// #define PIN_M1  6
-// #define PIN_AUX 5
-// #define PIN_RX  3 // Подключается к TX модуля
-// #define PIN_TX  4 // Подключается к RX модуля
+#define PIN_M0  7
+#define PIN_M1  6
+#define PIN_AUX 5
+#define PIN_RX  3 // Подключается к TX модуля
+#define PIN_TX  4 // Подключается к RX модуля
 
-#define PIN_M0  2
-#define PIN_M1  3
-#define PIN_AUX 4
-#define PIN_RX  0 // Подключается к TX модуля
-#define PIN_TX  1 // Подключается к RX модуля
 
 E220 lora(PIN_M0, PIN_M1, PIN_AUX, PIN_RX, PIN_TX);
 
@@ -94,21 +89,11 @@ void setup()
     Serial.begin(9600);
     Serial.println("Инициализация E220...");
 
-    if (!lora.begin(9600))
+    if (lora.begin(9600))
     {
         Serial.println("Ошибка инициализации модуля!");
         while (1)
             ;
-    }
-
-    // Получаем текущую конфигурацию
-    if (lora.getConfig(config))
-    {
-        Serial.println("Текущая конфигурация:");
-        Serial.print("Адрес: 0x");
-        Serial.println(config.address, HEX);
-        Serial.print("Канал: ");
-        Serial.println(config.channel);
     }
 
     // Настраиваем модуль (опционально)
@@ -121,7 +106,17 @@ void setup()
     config.enableRSSI = false;
     config.enableLBT = false;
 
-    if (lora.configure(config))
+    // Получаем текущую конфигурацию
+    if (lora.getConfig(config))
+    {
+        Serial.println("Текущая конфигурация???:");
+        Serial.print("Адрес: 0x");
+        Serial.println(config.address, HEX);
+        Serial.print("Канал: ");
+        Serial.println(config.channel);
+    }
+
+    if (!lora.configure(config))
     {
         Serial.println("Конфигурация обновлена!");
     }
@@ -129,60 +124,60 @@ void setup()
     Serial.println("Готов к работе!");
 
     // --------- rover ---------
-    setupPinRover();
-    // testMotorRover();
+     setupPinRover();
+//     testMotorRover();
 }
 
 void loop()
 {
-    // // Отправляем SAY HELLO каждые 10 секунд
-    // unsigned long currentTime = millis();
+     // Отправляем SAY HELLO каждые 10 секунд
+     unsigned long currentTime = millis();
 
-    // if (currentTime - previousTime >= interval) {
-    //     sendSayHello();
-    //     previousTime = currentTime;
-    // }
+     if (currentTime - previousTime >= interval) {
+         sendSayHello();
+         previousTime = currentTime;
+     }
     
     // Проверяем полученные данные
-    if (lora.available())
-    {
-        String msg = lora.receiveString();
-        Serial.print("R: ");
-        Serial.print(msg); 
+     if (lora.available())
+     {
+         String msg = lora.receiveString();
+         Serial.print("R: ");
+         Serial.print(msg); 
 
-        msg.trim(); // Удаляем \n
+         msg.trim(); // Удаляем \n
 
-        if (msg.length() > 0)
-        {
-            char command = msg.charAt(0);
+         if (msg.length() > 0)
+         {
+             char command = msg.charAt(0);
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             
-            // ЭКСТРЕННАЯ ОСТАНОВКА
-            if (command == 'R') 
-            {
-                stopRover();
-                isMoving = false; // Сбрасываем флаг, отменяя текущий таймер
-            }
-            // если ровер стоит
-            else if (!isMoving) 
-            {
-                long seconds = msg.substring(1).toInt(); 
-                if (seconds <= 0) seconds = 0; // можно 1
+             // ЭКСТРЕННАЯ ОСТАНОВКА
+             if (command == 'R') 
+             {
+                 stopRover();
+                 isMoving = false; // Сбрасываем флаг, отменяя текущий таймер
+             }
+             // если ровер стоит
+             else if (!isMoving) 
+             {
+                 long seconds = msg.substring(1).toInt(); 
+                 if (seconds <= 0) seconds = 0; // можно 1
                 
-                moveDuration = seconds * 100; 
+                 moveDuration = seconds * 100; 
 
-                if (command == 'W') { forwardRover();  isMoving = true; roverStartTime = millis(); }
-                if (command == 'S') { backwardRover(); isMoving = true; roverStartTime = millis(); }
-                if (command == 'A') { leftRover();     isMoving = true; roverStartTime = millis(); }
-                if (command == 'D') { rightRover();    isMoving = true; roverStartTime = millis(); }
-            }
-        }
-    }
+                 if (command == 'W') { forwardRover();  isMoving = true; roverStartTime = millis(); }
+                 if (command == 'S') { backwardRover(); isMoving = true; roverStartTime = millis(); }
+                 if (command == 'A') { leftRover();     isMoving = true; roverStartTime = millis(); }
+                 if (command == 'D') { rightRover();    isMoving = true; roverStartTime = millis(); }
+             }
+         }
+     }
 
-    if (isMoving && (millis() - roverStartTime >= moveDuration))
-    {
-        stopRover();
-        isMoving = false;
-    }
+     if (isMoving && (millis() - roverStartTime >= moveDuration))
+     {
+         stopRover();
+         isMoving = false;
+     }
 
     // Отправляем данные по Serial
     if (Serial.available())
@@ -204,4 +199,3 @@ bool sendSayHello()
     lora.sendStringWithAddress("Hello", 0x1234, 23);
     return true;
 }
-
