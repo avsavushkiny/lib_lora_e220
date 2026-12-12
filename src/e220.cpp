@@ -1,5 +1,15 @@
-#include "E220.h"
+#include "e220.h"
 #include <Arduino.h>
+
+static const uint32_t CONFIG_BAUD = 9600; // в режиме конфигурации UART всегда 9600 8N1
+static const uint16_t RX_GAP_MS = 20;     // пауза между байтами = конец пакета
+static const size_t RX_STRING_MAX = 512;
+
+static uint32_t baudValue(UARTBaudRate b)
+{
+    static const uint32_t table[8] = {1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200};
+    return table[b & 0x07];
+}
 
 E220::E220(uint8_t m0Pin, uint8_t m1Pin, uint8_t auxPin, uint8_t rxPin, uint8_t txPin)
 {
@@ -9,6 +19,13 @@ E220::E220(uint8_t m0Pin, uint8_t m1Pin, uint8_t auxPin, uint8_t rxPin, uint8_t 
     _serial = new SoftwareSerial(rxPin, txPin);
     _currentMode = MODE_NORMAL;
     _lastRSSI = 0;
+    _baud = 9600;
+    _rssiEnabled = false;
+}
+
+E220::~E220()
+{
+    delete _serial;
 }
 
 bool E220::begin(uint32_t baudRate)
@@ -17,10 +34,12 @@ bool E220::begin(uint32_t baudRate)
     pinMode(_m1Pin, OUTPUT);
     pinMode(_auxPin, INPUT_PULLUP);
 
-    _serial->begin(baudRate);
+    _baud = baudRate;
+    _serial->begin(_baud);
 
-    // Сброс в нормальный режим
-    setMode(MODE_NORMAL);
+    // Принудительно выставляем пины (setMode() вышел бы сразу, т.к. _currentMode уже NORMAL)
+    setModePins(MODE_NORMAL);
+    _currentMode = MODE_NORMAL;
     delay(100);
 
     // Ждём готовности модуля
@@ -46,13 +65,25 @@ void E220::setMode(E220Mode mode)
     if (_currentMode == mode)
         return;
 
+    waitForAUX();      // дождаться окончания текущей операции модуля
     setModePins(mode);
-    delay(20); // Время на переключение режима
+    delay(40);         // при переключении AUX уходит в LOW
+    waitForAUX();
+    delay(10);
 
-    // Если выходим из конфигурационного режима, нужно больше времени
-    if (_currentMode == MODE_CONFIG)
+    // В режиме конфигурации модуль работает на 9600 8N1
+    if (_baud != CONFIG_BAUD)
     {
-        waitForAUX();
+        if (mode == MODE_CONFIG)
+        {
+            _serial->end();
+            _serial->begin(CONFIG_BAUD);
+        }
+        else if (_currentMode == MODE_CONFIG)
+        {
+            _serial->end();
+            _serial->begin(_baud);
+        }
     }
 
     _currentMode = mode;
@@ -68,36 +99,48 @@ bool E220::isReady()
     return digitalRead(_auxPin) == HIGH;
 }
 
-void E220::waitForAUX()
+bool E220::waitForAUX(uint16_t timeoutMs)
 {
     unsigned long start = millis();
     while (digitalRead(_auxPin) == LOW)
     {
-        if (millis() - start > 2000)
+        if (millis() - start > timeoutMs)
         {
-            break; // Таймаут 2 секунды
+            return false; // таймаут
         }
         delay(1);
     }
+    return true;
 }
 
-bool E220::sendData(const uint8_t *data, size_t len)
+bool E220::prepareTx()
 {
     if (_currentMode != MODE_NORMAL && _currentMode != MODE_WOR_TX)
     {
         setMode(MODE_NORMAL);
-        waitForAUX();
     }
+    return waitForAUX();
+}
 
-    waitForAUX();
+bool E220::finishTx()
+{
+    _serial->flush();
+    delay(5); // дать AUX уйти в LOW
+    return waitForAUX(5000);
+}
+
+bool E220::sendData(const uint8_t *data, size_t len)
+{
+    if (data == nullptr || len == 0)
+        return false;
+
+    if (!prepareTx())
+        return false;
 
     size_t sent = _serial->write(data, len);
-    _serial->flush();
+    bool ok = finishTx();
 
-    // Ждём завершения передачи
-    waitForAUX();
-
-    return sent == len;
+    return ok && sent == len;
 }
 
 bool E220::sendString(const String &message)
@@ -107,20 +150,23 @@ bool E220::sendString(const String &message)
 
 bool E220::sendStringWithAddress(const String &message, uint16_t destAddress, uint8_t destChannel)
 {
-    // Формируем префикс: [DD DD CC] где DD - адрес (2 байта), CC - канал (1 байт)
+    // Префикс [ADDH ADDL CHAN] и данные должны уходить в UART непрерывно,
+    // иначе модуль примет префикс как отдельный пакет.
     uint8_t prefix[3];
-    prefix[0] = (destAddress >> 8) & 0xFF;  // Старший байт адреса
-    prefix[1] = destAddress & 0xFF;         // Младший байт адреса
-    prefix[2] = destChannel;                // Канал
+    prefix[0] = (destAddress >> 8) & 0xFF;
+    prefix[1] = destAddress & 0xFF;
+    prefix[2] = destChannel;
 
-    // Отправляем префикс
-    if (!sendData(prefix, 3)) {
+    if (!prepareTx())
         return false;
-    }
-    
-    // Отправляем сообщение SAY
-    String sayMessage = "SAY " + message;
-    return sendString(sayMessage);
+
+    size_t sent = _serial->write(prefix, 3);
+    sent += _serial->write((const uint8_t *)"SAY ", 4);
+    sent += _serial->write((const uint8_t *)message.c_str(), message.length());
+
+    bool ok = finishTx();
+
+    return ok && sent == 7 + message.length();
 }
 
 int E220::available()
@@ -134,16 +180,26 @@ int E220::available()
 
 size_t E220::receiveData(uint8_t *buffer, size_t maxLen)
 {
-    size_t received = 0;
-    unsigned long start = millis();
+    if (buffer == nullptr || maxLen == 0 || !_serial->available())
+        return 0;
 
-    while (received < maxLen && (millis() - start) < 100)
+    size_t received = 0;
+    unsigned long last = millis();
+
+    while (received < maxLen && (millis() - last) < RX_GAP_MS)
     {
         if (_serial->available())
         {
             buffer[received++] = _serial->read();
-            start = millis();
+            last = millis();
         }
+    }
+
+    // Если пакет принят целиком (не упёрлись в maxLen), последний байт - RSSI
+    if (_rssiEnabled && received > 0 && received < maxLen)
+    {
+        _lastRSSI = (int8_t)buffer[received - 1]; // дБм = -(256 - байт)
+        received--;
     }
 
     return received;
@@ -152,15 +208,24 @@ size_t E220::receiveData(uint8_t *buffer, size_t maxLen)
 String E220::receiveString()
 {
     String result = "";
-    unsigned long start = millis();
+    if (!_serial->available())
+        return result;
 
-    while ((millis() - start) < 10) //100
+    unsigned long last = millis();
+
+    while ((millis() - last) < RX_GAP_MS && result.length() < RX_STRING_MAX)
     {
         if (_serial->available())
         {
             result += (char)_serial->read();
-            start = millis();
+            last = millis();
         }
+    }
+
+    if (_rssiEnabled && result.length() > 0)
+    {
+        _lastRSSI = (int8_t)result[result.length() - 1];
+        result.remove(result.length() - 1);
     }
 
     return result;
@@ -171,99 +236,108 @@ int8_t E220::getLastRSSI()
     return _lastRSSI;
 }
 
-uint8_t E220::calculateCRC(const uint8_t *data, uint8_t len)
+// Отправка команды и чтение ответа в ТЕКУЩЕМ режиме (должен быть CONFIG)
+uint8_t E220::transact(const uint8_t *cmd, uint8_t cmdLen, uint8_t *resp, uint8_t maxResp)
 {
-    uint8_t crc = 0;
-    for (uint8_t i = 0; i < len; i++)
-    {
-        crc ^= data[i];
-    }
-    return crc;
-}
-
-bool E220::sendCommand(const uint8_t *cmd, uint8_t cmdLen, uint8_t *response, uint8_t respLen)
-{
-    E220Mode previousMode = _currentMode;
-
-    // Переключаемся в режим конфигурации
-    if (_currentMode != MODE_CONFIG)
-    {
-        setMode(MODE_CONFIG);
-        waitForAUX();
-    }
-
-    // Очищаем буфер
     while (_serial->available())
     {
         _serial->read();
     }
 
-    // Отправляем команду
     _serial->write(cmd, cmdLen);
     _serial->flush();
 
-    // Ждём ответ
-    delay(50);
-
-    // Читаем ответ
     uint8_t received = 0;
-    unsigned long start = millis();
+    unsigned long last = millis();
 
-    while (received < respLen && (millis() - start) < 500)
+    while (received < maxResp && (millis() - last) < 300)
     {
         if (_serial->available())
         {
-            response[received++] = _serial->read();
+            resp[received++] = _serial->read();
+            last = millis();
         }
     }
 
-    // Возвращаемся в предыдущий режим
-    if (previousMode != MODE_CONFIG)
-    {
-        setMode(previousMode);
-    }
+    return received;
+}
 
-    return received == respLen && response[0] == 0xC1;
+// Переключиться в CONFIG, выполнить команду, вернуться в прежний режим
+uint8_t E220::sendCommand(const uint8_t *cmd, uint8_t cmdLen, uint8_t *resp, uint8_t maxResp)
+{
+    E220Mode previousMode = _currentMode;
+
+    setMode(MODE_CONFIG);
+    uint8_t received = transact(cmd, cmdLen, resp, maxResp);
+    setMode(previousMode);
+
+    return received;
 }
 
 bool E220::configure(const E220Config &config)
 {
-    // Команда: C0 + начальный адрес(00) + длина(09) + параметры
-    uint8_t cmd[13] = {
-        0xC0, 0x00, 0x09,                                           // Заголовок команды
-        (uint8_t)(config.address >> 8),                             // ADDH
-        (uint8_t)(config.address & 0xFF),                           // ADDL
-        config.channel,                                             // CHAN
-        (uint8_t)((config.uartBaud << 2) | (0 << 1) | 0),           // SPED (UART)
-        (uint8_t)((config.airRate << 5) | (config.power << 2) | 0), // OPTION
-        (uint8_t)((config.fixedTransmission ? 0x01 : 0x00) |
-                  (config.enableRSSI ? 0x02 : 0x00) |
-                  (config.enableLBT ? 0x10 : 0x00)), // TRANSMISSION_MODE
-        0x00, 0x00, 0x00, 0x00                       // Криптография (не используется)
+    if (config.channel > 80)
+        return false;
+
+    // C0 00 08 ADDH ADDL REG0 REG1 CHAN REG3 CRYPT_H CRYPT_L
+    uint8_t cmd[11] = {
+        0xC0, 0x00, 0x08,
+        (uint8_t)(config.address >> 8),                       // ADDH
+        (uint8_t)(config.address & 0xFF),                     // ADDL
+        (uint8_t)((config.uartBaud << 5) | (0 << 3) | config.airRate), // REG0: baud, 8N1, air rate
+        (uint8_t)(config.power & 0x03),                       // REG1: подпакет 200 байт, power
+        config.channel,                                       // CHAN (REG2)
+        (uint8_t)((config.enableRSSI ? 0x80 : 0x00) |         // REG3
+                  (config.fixedTransmission ? 0x40 : 0x00) |
+                  (config.enableLBT ? 0x10 : 0x00) |
+                  0x03),                                      // WOR цикл по умолчанию (2000 мс)
+        0x00, 0x00                                            // ключ шифрования (не используется)
     };
 
-    uint8_t response[13];
-    return sendCommand(cmd, 13, response, 13);
+    uint8_t response[11];
+    E220Mode previousMode = _currentMode;
+
+    setMode(MODE_CONFIG);
+    uint8_t n = transact(cmd, sizeof(cmd), response, sizeof(response));
+    bool ok = (n == sizeof(response) && response[0] == 0xC1);
+
+    if (ok)
+    {
+        // Новая скорость применится при выходе из CONFIG
+        _baud = baudValue(config.uartBaud);
+        _rssiEnabled = config.enableRSSI;
+    }
+
+    setMode(previousMode);
+    return ok;
 }
 
 bool E220::getConfig(E220Config &config)
 {
-    uint8_t cmd[] = {0xC1, 0x00, 0x09};
-    uint8_t response[13];
+    uint8_t cmd[] = {0xC1, 0x00, 0x08};
+    uint8_t r[11];
 
-    if (!sendCommand(cmd, 3, response, 13))
+    if (sendCommand(cmd, 3, r, sizeof(r)) != sizeof(r) || r[0] != 0xC1)
     {
         return false;
     }
 
-    config.address = (response[4] << 8) | response[5];
-    config.channel = response[6];
-    config.uartBaud = (UARTBaudRate)((response[7] >> 2) & 0x07);
-    config.airRate = (AirDataRate)((response[8] >> 5) & 0x07);
-    config.power = (TransmitPower)((response[8] >> 2) & 0x03);
-    config.fixedTransmission = (response[9] & 0x01) != 0;
-    config.enableRSSI = (response[9] & 0x02) != 0;
-    config.enableLBT = (response[9] & 0x10) != 0;
+    // r[3]=ADDH r[4]=ADDL r[5]=REG0 r[6]=REG1 r[7]=CHAN r[8]=REG3
+    config.address = ((uint16_t)r[3] << 8) | r[4];
+    config.uartBaud = (UARTBaudRate)((r[5] >> 5) & 0x07);
+
+    uint8_t air = r[5] & 0x07;
+    if (air < AIR_2_4K)
+        air = AIR_2_4K; // 000..010 = 2.4k
+    config.airRate = (AirDataRate)air;
+
+    config.power = (TransmitPower)(r[6] & 0x03);
+    config.channel = r[7];
+    config.enableRSSI = (r[8] & 0x80) != 0;
+    config.fixedTransmission = (r[8] & 0x40) != 0;
+    config.enableLBT = (r[8] & 0x10) != 0;
+
+    _rssiEnabled = config.enableRSSI;
 
     return true;
 }
@@ -271,25 +345,27 @@ bool E220::getConfig(E220Config &config)
 void E220::reset()
 {
     setMode(MODE_CONFIG);
-    waitForAUX();
 
-    uint8_t cmd[] = {0xC4, 0x00, 0x01}; // Команда сброса
-    _serial->write(cmd, 3);
-    _serial->flush();
+    uint8_t cmd[] = {0xC4, 0xC4, 0xC4}; // команда сброса
+    uint8_t resp[3];
+    transact(cmd, sizeof(cmd), resp, sizeof(resp));
 
-    delay(200);
+    delay(50);
+    waitForAUX(); // модуль перезагружается
+
     setMode(MODE_NORMAL);
 }
 
 uint32_t E220::getVersion()
 {
-    uint8_t cmd[] = {0xC3, 0x00, 0x01};
-    uint8_t response[6];
+    uint8_t cmd[] = {0xC1, 0xC1, 0xC1}; // чтение информации о модуле
+    uint8_t r[10];
 
-    if (!sendCommand(cmd, 3, response, 6))
+    uint8_t n = sendCommand(cmd, 3, r, sizeof(r));
+    if (n < 6 || r[0] != 0xC1)
     {
         return 0;
     }
 
-    return (response[4] << 8) | response[5];
+    return ((uint32_t)r[3] << 8) | r[4]; // модель, версия
 }
