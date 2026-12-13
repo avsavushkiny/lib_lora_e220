@@ -122,23 +122,91 @@ bool E220::prepareTx()
     return waitForAUX();
 }
 
+//bool E220::finishTx()
+//{
+//    _serial->flush();
+//    delay(5); // дать AUX уйти в LOW
+//    return waitForAUX(5000);
+//}
+
 bool E220::finishTx()
 {
+    Serial.println(F("[E220] flush START"));
+
     _serial->flush();
-    delay(5); // дать AUX уйти в LOW
-    return waitForAUX(5000);
+
+    Serial.println(F("[E220] flush DONE"));
+
+    delay(5);
+
+    Serial.print(F("[E220] AUX state: "));
+    Serial.println(digitalRead(_auxPin));
+
+    Serial.println(F("[E220] Waiting AUX HIGH"));
+
+    bool result = waitForAUX(5000);
+
+    Serial.print(F("[E220] Final AUX state: "));
+    Serial.println(digitalRead(_auxPin));
+
+    return result;
 }
+
+//bool E220::sendData(const uint8_t *data, size_t len)
+//{
+//    if (data == nullptr || len == 0)
+//        return false;
+//
+//    if (!prepareTx())
+//        return false;
+//
+//    size_t sent = _serial->write(data, len);
+//    bool ok = finishTx();
+//
+//    return ok && sent == len;
+//}
 
 bool E220::sendData(const uint8_t *data, size_t len)
 {
+    Serial.println(F("[E220] sendData START"));
+
     if (data == nullptr || len == 0)
+    {
+        Serial.println(F("[E220] Invalid data"));
         return false;
+    }
+
+    Serial.print(F("[E220] Length: "));
+    Serial.println(len);
+
+    Serial.println(F("[E220] Waiting AUX before TX"));
 
     if (!prepareTx())
+    {
+        Serial.println(F("[E220] ERROR: AUX timeout before TX"));
         return false;
+    }
+
+    Serial.println(F("[E220] AUX READY"));
+    Serial.println(F("[E220] SoftwareSerial write START"));
 
     size_t sent = _serial->write(data, len);
+
+    Serial.println(F("[E220] SoftwareSerial write DONE"));
+
+    Serial.print(F("[E220] Bytes sent: "));
+    Serial.println(sent);
+
+    Serial.println(F("[E220] Calling finishTx"));
+
     bool ok = finishTx();
+
+    Serial.println(F("[E220] finishTx DONE"));
+
+    Serial.print(F("[E220] AUX result: "));
+    Serial.println(ok ? F("READY") : F("TIMEOUT"));
+
+    Serial.println(F("[E220] sendData END"));
 
     return ok && sent == len;
 }
